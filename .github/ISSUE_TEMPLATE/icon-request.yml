@@ -9,7 +9,7 @@ body:
         UI icons from Lucide need no request: every Lucide icon is already exported (see the package README).
         Ask here for a brand logo, an official logo that Simple Icons lacks (vendored), or an icon we draw ourselves (custom).
         A new icon or brand ships as a minor release (`feat(icons)`).
-  - type: input
+  - type: textarea
     id: name
     attributes:
       label: Icon name
@@ -39,7 +39,7 @@ body:
       description: "Where and how the icon is used: screen or component, size, decorative or labelled (what the label says)."
     validations:
       required: true
-  - type: input
+  - type: textarea
     id: terms
     attributes:
       label: Trademark terms link
