@@ -14,7 +14,8 @@ MAX_BYTES = 256 * 1024
 OWNED_FILES = {
     "README.md", "CONTRIBUTING.md", ".gitignore", "LICENSE", "SECURITY.md", "profile/README.md",
     ".github/CODEOWNERS", ".github/pull_request_template.md",
-    ".github/ISSUE_TEMPLATE/task.yml", ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/task.yml", ".github/ISSUE_TEMPLATE/icon-request.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
     ".github/workflows/ci.yml", ".github/scripts/validate.py",
     ".github/scripts/check.sh", ".github/scripts/install-tool.sh",
     ".github/scripts/requirements.txt", ".github/tests/test_validate.py",
@@ -40,6 +41,14 @@ FIELDS = {
     "product": ("dropdown", "Product", ["iblonda", "tower", "verbanium", "platform"]),
     "size": ("dropdown", "Size", ["S", "M", "L"]),
     "risk": ("dropdown", "Risk", ["low", "high"]),
+}
+# Required fields of the Icon request form: id -> (type, label, options, multiple choice allowed).
+ICON_FIELDS = {
+    "name": ("textarea", "Icon name", None, False),
+    "product": ("dropdown", "Product", ["iblonda", "tower", "verbanium", "platform"], True),
+    "source": ("dropdown", "Source", ["lucide", "simple-icons", "vendored", "custom"], False),
+    "usage": ("textarea", "Usage", None, False),
+    "terms": ("textarea", "Trademark terms link", None, False),
 }
 # Retired npm scope: "@verbanium" followed by a slash, also regex-escaped. Packages use @verbanium-lab.
 RETIRED_SCOPE = re.compile(r"@verbanium\\?/")
@@ -100,12 +109,12 @@ def string(value):
     return isinstance(value, str) and bool(value.strip())
 
 
-def validate_form(form):
+def validate_form(form, name="Task", labels=("agent",), required=None):
     mapping(form, {"name", "description", "title", "labels", "projects", "body"}, "invalid form schema")
     for key in ("name", "description", "title"):
         require(string(form.get(key)), "form metadata must be strings")
-    require(form["name"] == "Task", "Task name contract")
-    require(form.get("labels") == ["agent"], "agent default contract")
+    require(form["name"] == name, "form name contract")
+    require(form.get("labels") == (list(labels) if labels else None), "default labels contract")
     require(form.get("projects") == ["verbanium-lab/2"], "Project default contract")
     require(isinstance(form.get("body"), list) and form["body"], "form body must be a nonempty array")
     fields = {}
@@ -145,14 +154,20 @@ def validate_form(form):
             require(type(attrs.get("multiple", False)) is bool, "multiple must be boolean")
             if "default" in attrs:
                 require(type(attrs["default"]) is int and 0 <= attrs["default"] < len(options), "invalid default index")
-    require(FIELDS.keys() <= fields.keys(), "missing required fields")
-    for field_id, (kind, label, options) in FIELDS.items():
+    if required is None:
+        required = {key: (*value, False) for key, value in FIELDS.items()}
+    require(required.keys() <= fields.keys(), "missing required fields")
+    for field_id, (kind, label, options, multiple) in required.items():
         item = fields[field_id]
         require(item["type"] == kind and item["attributes"]["label"] == label, "required field contract")
         require(item.get("validations", {}).get("required") is True, "field must be required")
         if options:
             require(item["attributes"]["options"] == options, "dropdown choices contract")
-            require(item["attributes"].get("multiple", False) is False, "single choice required")
+            require(multiple or item["attributes"].get("multiple", False) is False, "single choice required")
+
+
+def validate_icon_form(form):
+    validate_form(form, "Icon request", None, ICON_FIELDS)
 
 
 def validate_config(config):
@@ -857,6 +872,7 @@ def main():
         for path in paths:
             validate_package_scope(path, (root / path).read_text(encoding="utf-8"))
         validate_form(load_yaml(root / ".github/ISSUE_TEMPLATE/task.yml"))
+        validate_icon_form(load_yaml(root / ".github/ISSUE_TEMPLATE/icon-request.yml"))
         validate_config(load_yaml(root / ".github/ISSUE_TEMPLATE/config.yml"))
         validate_pr((root / ".github/pull_request_template.md").read_text())
         validate_owners((root / ".github/CODEOWNERS").read_text())

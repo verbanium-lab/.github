@@ -17,6 +17,58 @@ validator = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(validator)
 
 
+class IconFormTests(unittest.TestCase):
+    def setUp(self):
+        self.form = validator.load_yaml(ROOT / ".github/ISSUE_TEMPLATE/icon-request.yml")
+
+    def field(self, form, field_id):
+        return next(x for x in form["body"] if x.get("id") == field_id)
+
+    def reject(self, form, message=".+"):
+        with self.assertRaisesRegex(validator.Invalid, message):
+            validator.validate_icon_form(form)
+
+    def test_existing_form(self):
+        validator.validate_icon_form(self.form)
+
+    def test_task_and_icon_contracts_are_not_interchangeable(self):
+        with self.assertRaises(validator.Invalid):
+            validator.validate_form(self.form)
+        with self.assertRaises(validator.Invalid):
+            validator.validate_icon_form(validator.load_yaml(ROOT / ".github/ISSUE_TEMPLATE/task.yml"))
+
+    def test_missing_or_optional_required_field(self):
+        for field in validator.ICON_FIELDS:
+            with self.subTest(field=field):
+                form = copy.deepcopy(self.form)
+                form["body"] = [x for x in form["body"] if x.get("id") != field]
+                self.reject(form, "required fields")
+                form = copy.deepcopy(self.form)
+                self.field(form, field)["validations"]["required"] = False
+                self.reject(form, "must be required")
+
+    def test_source_options_are_exact(self):
+        for options in (["lucide", "simple-icons", "vendored"], ["lucide", "simple-icons", "custom", "vendored"],
+                        ["lucide", "simple-icons", "vendored", "custom", "other"]):
+            with self.subTest(options=options):
+                form = copy.deepcopy(self.form)
+                self.field(form, "source")["attributes"]["options"] = options
+                self.reject(form, "dropdown choices")
+        form = copy.deepcopy(self.form)
+        self.field(form, "source")["attributes"]["multiple"] = True
+        self.reject(form, "single choice")
+
+    def test_metadata_and_types(self):
+        for key, value in (("name", "Task"), ("labels", ["agent"]), ("projects", []), ("unknown", "typo")):
+            with self.subTest(key=key):
+                form = copy.deepcopy(self.form)
+                form[key] = value
+                self.reject(form)
+        form = copy.deepcopy(self.form)
+        self.field(form, "name")["type"] = "input"
+        self.reject(form, "unsupported field type")
+
+
 class DefaultsTests(unittest.TestCase):
     def setUp(self):
         self.form = validator.load_yaml(ROOT / ".github/ISSUE_TEMPLATE/task.yml")

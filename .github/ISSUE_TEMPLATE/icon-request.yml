@@ -1,0 +1,48 @@
+name: Icon request
+description: Ask for a brand logo or an own icon in @verbanium-lab/icons (verbanium-lab/packages). Every Lucide icon is already there.
+title: "icons: add <name>"
+projects: ["verbanium-lab/2"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        UI icons from Lucide need no request: every Lucide icon is already exported (see the package README).
+        Ask here for a brand logo, an official logo that Simple Icons lacks (vendored), or an icon we draw ourselves (custom).
+        A new icon or brand ships as a minor release (`feat(icons)`).
+  - type: textarea
+    id: name
+    attributes:
+      label: Icon name
+      description: "Kebab-case Lucide name or Simple Icons slug (for example `bookmark-check`, `linkedin`). For a custom icon, the name we want (it may not equal a Lucide, Simple Icons or vendored name)."
+    validations:
+      required: true
+  - type: dropdown
+    id: product
+    attributes:
+      label: Product
+      multiple: true
+      options: [iblonda, tower, verbanium, platform]
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Source
+      description: "lucide and simple-icons: already in the pinned package, or in its next release. vendored: an official logo Simple Icons lacks (needs the owner's approval of the download). custom: we draw it (24 x 24 grid, 2 px stroke, round caps and joins)."
+      options: [lucide, simple-icons, vendored, custom]
+    validations:
+      required: true
+  - type: textarea
+    id: usage
+    attributes:
+      label: Usage
+      description: "Where and how the icon is used: screen or component, size, decorative or labelled (what the label says)."
+    validations:
+      required: true
+  - type: textarea
+    id: terms
+    attributes:
+      label: Trademark terms link
+      description: "Required for a brand logo: the link to the brand's own logo or trademark terms (https). Write `n/a` for a UI icon."
+    validations:
+      required: true

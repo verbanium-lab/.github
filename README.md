@@ -13,6 +13,7 @@ GitHub applies to every repository without its own copy.
 | File | Purpose |
 | --- | --- |
 | `.github/ISSUE_TEMPLATE/task.yml` | "Task" form: goal, scope, done when, how to verify, product, size, risk. Adds the `agent` label and Project 2 |
+| `.github/ISSUE_TEMPLATE/icon-request.yml` | "Icon request" form for `@verbanium-lab/icons`: name, product, source (lucide, simple-icons, vendored, custom), usage, trademark terms. Adds Project 2 |
 | `.github/ISSUE_TEMPLATE/config.yml` | Disables blank issues |
 | `.github/pull_request_template.md` | PR template: `Closes #N`, what changed, how it was verified |
 | `SECURITY.md` | Default security policy: private reports through GitHub on this repository |
