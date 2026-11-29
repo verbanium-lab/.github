@@ -197,7 +197,7 @@ jobs:
           deployment = subprocess.check_output(
               ['gh', 'api', '-X', 'POST', f"repos/{env['REPOSITORY']}/deployments",
                '-f', f"ref={ref}", '-f', f"environment={env['DEPLOYMENT_ENV']}",
-               '-f', f"payload={payload}", '-f', 'auto_merge=false', '-f', 'required_contexts[]='],
+               '-f', f"payload={payload}", '-F', 'auto_merge=false', '-f', 'required_contexts[]='],
               text=True,
           )
           deployment_id = json.loads(deployment)['id']

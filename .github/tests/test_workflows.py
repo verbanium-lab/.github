@@ -323,6 +323,12 @@ class WorkflowBehaviorTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(values, {})
 
+    def test_deployed_tag_sends_boolean_and_array_fields_typed(self):
+        # gh api -f sends strings; GitHub rejects auto_merge="false" with HTTP 422.
+        record = embedded_python('.github/workflows/deployed-tag.yml', 'Record GitHub Deployment')
+        self.assertIn("'-F', 'auto_merge=false'", record)
+        self.assertNotIn("'-f', 'auto_merge=", record)
+
     def release(self, **changes):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'output'
