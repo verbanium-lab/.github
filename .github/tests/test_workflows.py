@@ -398,7 +398,7 @@ class WorkflowBehaviorTests(unittest.TestCase):
                 self.assertEqual(values, {})
 
     def release_merge(self, pulls, files, checks=GREEN, merge_exit=0, with_checks_log=False, mode='always',
-                      closed=None, compare='ahead', logs=None):
+                      closed=None, compare='ahead', logs=None, label=None):
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
             (d / 'gh').write_text(FAKE_GH)
@@ -413,6 +413,8 @@ class WorkflowBehaviorTests(unittest.TestCase):
             env = dict(PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=str(d), GITHUB_REPOSITORY='verbanium-lab/wiki',
                        GITHUB_REPOSITORY_OWNER='verbanium-lab', GITHUB_STEP_SUMMARY=str(d / 'summary'),
                        GH_TOKEN='app-token', CHECKS_TOKEN='job-token', RELEASE_MODE=mode)
+            if label is not None:
+                env['CHECKBOX_LABEL'] = label
             result = subprocess.run([sys.executable, '-c', RELEASE_PR], env=env, capture_output=True, text=True)
             log = (d / 'merge.log').read_text() if (d / 'merge.log').exists() else ''
             checks_log = (d / 'checks.log').read_text() if (d / 'checks.log').exists() else ''
@@ -513,6 +515,21 @@ class WorkflowBehaviorTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(log, '')
                 self.assertEqual(logs['closed'], '')  # the description is read only once the rest passed
+
+    def test_release_mode_on_request_reads_the_checkbox_label_from_the_input(self):
+        production = 'Release and deploy to production after merge'
+        for name, label, body, merged in (
+            ('custom label ticked', production, '- [x] ' + production, True),
+            ('custom label, default text ticked', production, TICKED_BODY, False),
+            ('default text without label', None, TICKED_BODY, True),
+            ('label with regex characters', 'Ship (now) [1+1]?', '- [X] Ship (now) [1+1]?', True),
+            ('regex label does not match as a pattern', 'Ship (now) [1+1]?', '- [x] Ship now 1', False),
+        ):
+            with self.subTest(name):
+                result, log = self.release_merge([release_pr()], GOOD_FILES, mode='on-request',
+                                                 closed=[merged_pr(9, body=body)], label=label)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(bool(log), merged)
 
     def decision(self):
         namespace = {}

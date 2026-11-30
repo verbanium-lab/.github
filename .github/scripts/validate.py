@@ -615,11 +615,15 @@ def validate_reusable(workflow, kind):
         require(set(secrets) == {"VERBANIUM_CI_PRIVATE_KEY"} and secrets["VERBANIUM_CI_PRIVATE_KEY"].get("required") is True,
                 "the verbanium-ci key is the only secret")
         declared = call.get("inputs", {})
-        require(set(declared) == {"client-id", "release-mode"} and declared["client-id"].get("type") == "string"
-                and declared["client-id"].get("required") is True, "client-id and release-mode inputs only")
+        require(set(declared) == {"client-id", "release-mode", "checkbox-label"} and declared["client-id"].get("type") == "string"
+                and declared["client-id"].get("required") is True, "client-id, release-mode and checkbox-label inputs only")
         mode = declared["release-mode"]
         require(mode.get("type") == "string" and mode.get("default") == "always" and not mode.get("required"),
                 "optional release-mode input that defaults to always (callers on older pins keep merging)")
+        label = declared["checkbox-label"]
+        require(label.get("type") == "string" and not label.get("required")
+                and label.get("default") == "Release and deploy to release-candidate after merge",
+                "optional checkbox-label input that defaults to the release-candidate text")
         job = jobs["merge"]
         require(job.get("permissions") == {"checks": "read"} and "needs" not in job and "if" not in job,
                 "merge job token reads checks only (the merge uses the App token) and always runs")
@@ -627,8 +631,9 @@ def validate_reusable(workflow, kind):
                 "the App key stays behind the production environment")
         steps = job.get("steps", [])
         require(steps and steps[0].get("id") == "plan" and steps[0].get("env") == {
-                "CLIENT_ID": "${{ inputs.client-id }}", "RELEASE_MODE": "${{ inputs.release-mode }}"},
-                "validation must run first and read client-id and release-mode through env")
+                "CLIENT_ID": "${{ inputs.client-id }}", "RELEASE_MODE": "${{ inputs.release-mode }}",
+                "CHECKBOX_LABEL": "${{ inputs.checkbox-label }}"},
+                "validation must run first and read client-id, release-mode and checkbox-label through env")
         require('[[ "$RELEASE_MODE" =~ ^(always|on-request|never)$ ]]' in steps[0].get("run", ""),
                 "release-mode must be validated against its three values")
         require('("$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_run) && "$GITHUB_REF" == refs/heads/main'
@@ -642,7 +647,7 @@ def validate_reusable(workflow, kind):
         for needle in ("release-please--branches--main", "verbanium-ci[bot]", '"merge_method=squash"', 'f"sha={sha}"',
                        'REQUIRED_CHECK = "ci"', "ACTIONS_APP_ID = 15368", '"conclusion") != "success"',
                        "MANIFEST_LINE", "VERSION_LINE",
-                       'CHECKBOX = "- [x] Release and deploy to release-candidate after merge"',
+                       'CHECKBOX = "- [x] " + LABEL', 'os.environ.get("CHECKBOX_LABEL")',
                        'os.environ.get("RELEASE_MODE") == "on-request"', "release_request(closed, repo, HEAD, contained)"):
             require(needle in run, "release PR guard required: " + needle)
         off = "${{ steps.plan.outputs.release-mode != 'never' }}"
@@ -651,8 +656,9 @@ def validate_reusable(workflow, kind):
                 "no approvals, admin merges or auto-merge (auto-merge does not apply the ruleset bypass)")
         merge_step = steps[-1]
         require(merge_step.get("env") == {"GH_TOKEN": "${{ steps.app.outputs.token }}", "CHECKS_TOKEN": "${{ github.token }}",
-                                          "RELEASE_MODE": "${{ steps.plan.outputs.release-mode }}"},
-                "App token for the merge, job token only for reading checks, the validated release mode")
+                                          "RELEASE_MODE": "${{ steps.plan.outputs.release-mode }}",
+                                          "CHECKBOX_LABEL": "${{ steps.plan.outputs.checkbox-label }}"},
+                "App token for the merge, job token only for reading checks, the validated release mode and label")
     elif kind == "automerge":
         require(set(jobs) == {"gate"}, "one gate job required")
         secrets = call.get("secrets", {})
