@@ -21,8 +21,8 @@
 # Release mode (input `release-mode`, owner decision 2026-11-27, infra#412): when the merge happens.
 #   always      (default; today's behaviour) merge whenever the checks above pass;
 #   on-request  merge only if any pull request merged into main since the last merged Release PR
-#               has the line `- [x] Release and deploy to release-candidate after merge` ticked in
-#               its description and its merge commit is contained in the Release PR head (a later
+#               has the line `- [x] <checkbox-label>` ticked in its description (input
+#               `checkbox-label`, default `Release and deploy to release-candidate after merge`) and its merge commit is contained in the Release PR head (a later
 #               unticked merge does not cancel the request: a release ships everything on main);
 #               otherwise the Release PR waits for the owner;
 #   never       do nothing; the owner merges every Release PR.
@@ -62,6 +62,12 @@ on:
           request in it ticked the release checkbox) or never
         default: always
         type: string
+      checkbox-label:
+        description: >-
+          Text of the pull request checkbox that asks for a release in on-request mode (one line,
+          without the `- [x] ` prefix), e.g. "Release and deploy to production after merge"
+        default: Release and deploy to release-candidate after merge
+        type: string
     secrets:
       VERBANIUM_CI_PRIVATE_KEY:
         description: verbanium-ci App private key (organization secret)
@@ -90,15 +96,21 @@ jobs:
         env:
           CLIENT_ID: ${{ inputs.client-id }}
           RELEASE_MODE: ${{ inputs.release-mode }}
+          CHECKBOX_LABEL: ${{ inputs.checkbox-label }}
         run: |
           [[ ("$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_run) && "$GITHUB_REF" == refs/heads/main ]] \
             || { echo "::error::release PR merge runs on pushes to main or CI workflow_run only"; exit 1; }
           [[ "$CLIENT_ID" =~ ^Iv[0-9A-Za-z.]{10,40}$ ]] || { echo "::error::invalid client-id"; exit 1; }
           [[ "$RELEASE_MODE" =~ ^(always|on-request|never)$ ]] \
             || { echo "::error::release-mode must be always, on-request or never"; exit 1; }
+          [[ "$CHECKBOX_LABEL" =~ ^[^[:cntrl:]]{1,200}$ && "$CHECKBOX_LABEL" != *[[:space:]] && "$CHECKBOX_LABEL" != [[:space:]]* ]] \
+            || { echo "::error::checkbox-label must be one line of 1 to 200 characters without edge spaces"; exit 1; }
           [[ "$RELEASE_MODE" != never ]] || echo "Release PR merge is off for this repository (release-mode: never)." >> "$GITHUB_STEP_SUMMARY"
-          echo "client-id=$CLIENT_ID" >> "$GITHUB_OUTPUT"
-          echo "release-mode=$RELEASE_MODE" >> "$GITHUB_OUTPUT"
+          {
+            echo "client-id=$CLIENT_ID"
+            echo "release-mode=$RELEASE_MODE"
+            echo "checkbox-label=$CHECKBOX_LABEL"
+          } >> "$GITHUB_OUTPUT"
       - name: Mint verbanium-ci token
         id: app
         if: ${{ steps.plan.outputs.release-mode != 'never' }}
@@ -114,14 +126,15 @@ jobs:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           CHECKS_TOKEN: ${{ github.token }}
           RELEASE_MODE: ${{ steps.plan.outputs.release-mode }}
+          CHECKBOX_LABEL: ${{ steps.plan.outputs.checkbox-label }}
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess, sys
 
           # Decision logic of the on-request mode: pure functions, no I/O (tested and dry-run alone).
-          # The line below is the one shared with the pull request template (ticked form).
-          CHECKBOX = "- [x] Release and deploy to release-candidate after merge"
-          LABEL = CHECKBOX[len("- [x] "):]
+          # The label is the line shared with the pull request template (input `checkbox-label`).
+          LABEL = os.environ.get("CHECKBOX_LABEL") or "Release and deploy to release-candidate after merge"
+          CHECKBOX = "- [x] " + LABEL
           TICKED = re.compile(r"^ {0,3}[-*]\s+\[[xX]\]\s+" + re.escape(LABEL) + r"\s*$")
           COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
           FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")

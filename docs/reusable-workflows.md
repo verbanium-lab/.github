@@ -807,8 +807,14 @@ Input `release-mode` (string, optional) decides **when** the Release PR is merge
 | Mode | The job merges the Release PR |
 | --- | --- |
 | `always` (input default) | whenever the checks below pass: today's behaviour. A caller that does not set the input, or that is pinned to a commit from before this input existed, keeps it |
-| `on-request` | only when **any** pull request merged into `main` since the last Release PR has the line `- [x] Release and deploy to release-candidate after merge` ticked in its description and its merge commit is contained in the Release PR head; otherwise the Release PR waits for the owner |
+| `on-request` | only when **any** pull request merged into `main` since the last Release PR has the line `- [x] <checkbox-label>` ticked in its description (default label: `Release and deploy to release-candidate after merge`) and its merge commit is contained in the Release PR head; otherwise the Release PR waits for the owner |
 | `never` | never: the job writes one line to the run summary and does nothing (no App token is minted); the owner merges every Release PR |
+
+Input `checkbox-label` (string, optional) is the text of that line without the `- [x] ` prefix. It
+defaults to `Release and deploy to release-candidate after merge`, so existing callers keep working.
+A repository without a release candidate sets it, e.g. `checkbox-label: Release and deploy to production after merge`,
+and uses the same text in its pull request template. It must be one line of 1 to 200 characters without
+edge spaces; it is read through `env` and matched with `re.escape`.
 
 An unknown value fails the job before the App token is minted. The input is checked and read only in
 the first step, through `env`.
