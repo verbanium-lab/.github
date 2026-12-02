@@ -48,6 +48,7 @@ def github_output(text):
 PLAN = embedded_python('.github/workflows/image.yml', 'Validate inputs and publication boundary')
 MERGE = embedded_python('.github/workflows/image.yml', 'Merge and inspect OCI index')
 DEPLOYED = embedded_python('.github/workflows/deployed-tag.yml', 'Validate inputs and event boundary')
+RECORD = embedded_python('.github/workflows/deployed-tag.yml', 'Record GitHub Deployment')
 RELEASE = embedded_python('.github/workflows/release.yml', 'Validate inputs and event boundary')
 NOTIFY = embedded_python('.github/workflows/release-notify.yml', 'Validate tags and event boundary')
 RETENTION = embedded_python('.github/workflows/ghcr-cleanup.yml', 'Protect the latest ten sha tags')
@@ -79,6 +80,33 @@ elif args[:1] == ["api"]:
     else:
         name = "files" if "/files" in path else "pulls"
         print(json.dumps([json.load(open(os.path.join(d, name + ".json")))]))
+else:
+    sys.exit(2)
+'''
+
+FAKE_GH_DEPLOY = '''#!/usr/bin/env python3
+import json, os, sys
+d = os.environ["FAKE_DIR"]
+args = sys.argv[1:]
+open(os.path.join(d, "gh.log"), "a").write(json.dumps(args) + "\\n")
+if args[:2] == ["release", "view"]:
+    target = os.environ.get("RELEASE_TARGET", "")
+    if not target:
+        sys.exit(1)
+    print(target)
+elif args[:1] == ["api"]:
+    method = args[2] if len(args) > 2 and args[1] == "-X" else ""
+    path = next((a for a in args if a.startswith("repos/")), "")
+    if method == "POST" and path.endswith("/deployments") and "/statuses" not in path:
+        if os.path.exists(os.path.join(d, "create_exit")):
+            sys.exit(int(open(os.path.join(d, "create_exit")).read()))
+        print(json.dumps({"id": int(os.environ.get("DEPLOYMENT_ID", "9001"))}))
+    elif method == "POST" and "/deployments/" in path and path.endswith("/statuses"):
+        if os.path.exists(os.path.join(d, "status_exit")):
+            sys.exit(int(open(os.path.join(d, "status_exit")).read()))
+        print(json.dumps({"id": 1}))
+    else:
+        sys.exit(2)
 else:
     sys.exit(2)
 '''
@@ -328,6 +356,107 @@ class WorkflowBehaviorTests(unittest.TestCase):
         record = embedded_python('.github/workflows/deployed-tag.yml', 'Record GitHub Deployment')
         self.assertIn("'-F', 'auto_merge=false'", record)
         self.assertNotIn("'-f', 'auto_merge=", record)
+        self.assertIn("'-f', 'required_contexts[]'", record)
+        self.assertNotIn('required_contexts[]=', record)
+
+    def record_deployment(self, create_exit=0, status_exit=0, deployment_id=9001, **changes):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            (d / 'gh').write_text(FAKE_GH_DEPLOY)
+            (d / 'gh').chmod(0o755)
+            if create_exit:
+                (d / 'create_exit').write_text(str(create_exit))
+            if status_exit:
+                (d / 'status_exit').write_text(str(status_exit))
+            env = dict(PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=str(d), GH_TOKEN='workflow-token',
+                       DEPLOYMENT_ID=str(deployment_id),
+                       REPOSITORY='verbanium-lab/iblonda-apps', DEPLOYMENT_ENV='production',
+                       IMAGE='ghcr.io/verbanium-lab/iblonda-web', DIGEST='sha256:' + 'd' * 64,
+                       RELEASE='', DEFAULT_BRANCH='main')
+            env.update(changes)
+            result = subprocess.run([sys.executable, '-c', RECORD], env=env, capture_output=True, text=True)
+            log = (d / 'gh.log').read_text() if (d / 'gh.log').exists() else ''
+            calls = [json.loads(line) for line in log.splitlines() if line.strip()]
+            return result, calls
+
+    def deployment_create_call(self, calls):
+        def is_create(call):
+            if call[:3] != ['api', '-X', 'POST']:
+                return False
+            path = next((a for a in call if a.startswith('repos/')), '')
+            return path.endswith('/deployments') and '/statuses' not in path
+
+        matches = [c for c in calls if is_create(c)]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
+    def deployment_status_call(self, calls):
+        matches = [c for c in calls if c[:3] == ['api', '-X', 'POST']
+                   and any(a.endswith('/statuses') for a in c)]
+        self.assertEqual(len(matches), 1)
+        return matches[0]
+
+    def test_record_github_deployment_posts_empty_required_contexts_and_typed_auto_merge(self):
+        for image, deploy_env in (
+            ('ghcr.io/verbanium-lab/iblonda-web', 'production'),
+            ('ghcr.io/verbanium-lab/iblonda-admin', 'production'),
+            ('ghcr.io/verbanium-lab/iblonda-web', 'rc'),
+            ('ghcr.io/verbanium-lab/iblonda-web', 'dev'),
+        ):
+            with self.subTest(image=image, deploy_env=deploy_env):
+                digest = 'sha256:' + ('a' if 'admin' in image else 'b') * 64
+                result, calls = self.record_deployment(IMAGE=image, DIGEST=digest, DEPLOYMENT_ENV=deploy_env)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                create = self.deployment_create_call(calls)
+                self.assertIn('required_contexts[]', create)
+                self.assertNotIn('required_contexts[]=', create)
+                self.assertIn('-F', create)
+                self.assertIn('auto_merge=false', create)
+                self.assertEqual(create[create.index('auto_merge=false') - 1], '-F')
+                ref_field = next(x for x in create if x.startswith('ref='))
+                self.assertEqual(ref_field, 'ref=refs/heads/main')
+                self.assertIn(f'environment={deploy_env}', create)
+                payload = json.loads(next(x.split('=', 1)[1] for x in create if x.startswith('payload=')))
+                self.assertEqual(payload, {'image': image, 'digest': digest, 'release': ''})
+                status = self.deployment_status_call(calls)
+                self.assertTrue(any('repos/verbanium-lab/iblonda-apps/deployments/9001/statuses' in a
+                                    for a in status))
+                self.assertIn('state=success', status)
+                self.assertLess(calls.index(create), calls.index(status))
+
+    def test_record_github_deployment_uses_release_target_commit_when_present(self):
+        sha = 'e' * 40
+        release = 'iblonda-2026.12.02-' + 'f' * 7
+        result, calls = self.record_deployment(RELEASE=release, RELEASE_TARGET=sha)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        create = self.deployment_create_call(calls)
+        self.assertEqual(next(x for x in create if x.startswith('ref=')), f'ref={sha}')
+        release_call = calls[0]
+        self.assertEqual(release_call[:4], ['release', 'view', release, '--repo'])
+        payload = json.loads(next(x.split('=', 1)[1] for x in create if x.startswith('payload=')))
+        self.assertEqual(payload['release'], release)
+
+    def test_record_github_deployment_keeps_default_branch_ref_when_release_lookup_fails(self):
+        release = 'iblonda-2026.12.02-' + 'a' * 7
+        result, calls = self.record_deployment(RELEASE=release)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        create = self.deployment_create_call(calls)
+        self.assertEqual(next(x for x in create if x.startswith('ref=')), 'ref=refs/heads/main')
+
+    def test_record_github_deployment_create_failure_skips_success_status(self):
+        result, calls = self.record_deployment(create_exit=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1)
+        path = next(a for a in calls[0] if a.startswith('repos/'))
+        self.assertTrue(path.endswith('/deployments'))
+        self.assertNotIn('/statuses', path)
+
+    def test_record_github_deployment_status_failure_fails_the_step(self):
+        result, calls = self.record_deployment(status_exit=1, deployment_id=4242)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 2)
+        status = self.deployment_status_call(calls)
+        self.assertTrue(any('/deployments/4242/statuses' in a for a in status))
 
     def release(self, **changes):
         with tempfile.TemporaryDirectory() as directory:
