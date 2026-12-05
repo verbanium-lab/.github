@@ -631,6 +631,16 @@ class NotifyBoundaryTests(unittest.TestCase):
                     validator.validate_reusable(bad, 'notify')
 
 
+VERIFY = 'Deploy the digest in Coolify and wait for the live build'
+STARTED = 'Mark the deployment record in progress'
+SUCCESS = 'Mark the deployment record successful'
+FAILED = 'Mark the deployment record failed'
+
+
+def deploy_step(workflow, name):
+    return next(s for s in workflow['jobs']['deploy']['steps'] if s.get('name') == name)
+
+
 class DeployBoundaryTests(unittest.TestCase):
     def test_shared_retag_boundary_rejections(self):
         for kind, job_name in [('deploy', 'deploy'), ('deployed', 'tag')]:
@@ -671,8 +681,8 @@ class DeployBoundaryTests(unittest.TestCase):
             lambda w: w['jobs']['deploy']['concurrency'].update(group='unrelated'),
             lambda w: w['jobs']['plan'].update(permissions={'packages': 'write'}),
             lambda w: w['jobs']['record'].update(permissions={'packages': 'write'}),
-            lambda w: w['jobs']['deploy']['steps'][2].update({'if': '${{ false }}'}),
-            lambda w: w['jobs']['deploy']['steps'][2].update(run='echo skip verification'),
+            lambda w: deploy_step(w, VERIFY).update({'if': '${{ false }}'}),
+            lambda w: deploy_step(w, VERIFY).update(run='echo skip verification'),
         ):
             bad = copy.deepcopy(base)
             mutate(bad)
@@ -692,10 +702,10 @@ class DeployBoundaryTests(unittest.TestCase):
             lambda w: w[True]['workflow_call']['inputs'].update(extra={'type': 'string'}),
             lambda w: w[True]['workflow_call']['inputs']['environment'].update(default='staging'),
             lambda w: w['jobs']['deploy']['concurrency'].update({'cancel-in-progress': True}),
-            lambda w: w['jobs']['deploy']['steps'][2]['env'].update(APP_UUID='${{ inputs.coolify-app-uuid }}'),
+            lambda w: deploy_step(w, VERIFY)['env'].update(APP_UUID='${{ inputs.coolify-app-uuid }}'),
             lambda w: w['jobs']['plan']['steps'][0]['env'].update(TOKEN='${{ secrets.COOLIFY_DEPLOY_TOKEN }}'),
             lambda w: w['jobs']['record']['steps'][1]['env'].update(TOKEN='${{ secrets.COOLIFY_DEPLOY_TOKEN }}'),
-            lambda w: w['jobs']['deploy']['steps'][1]['with'].update(tags='tag:admin'),
+            lambda w: deploy_step(w, 'Join the tailnet (ephemeral, tag:ci)')['with'].update(tags='tag:admin'),
             lambda w: w['jobs']['deploy']['steps'].pop(0),
             lambda w: w['jobs']['deploy']['steps'][0]['env'].pop('TS_AUDIENCE'),
             lambda w: w['jobs']['deploy']['steps'][0].update(run='echo ok'),
@@ -706,6 +716,60 @@ class DeployBoundaryTests(unittest.TestCase):
             with self.subTest(workflow=bad):
                 with self.assertRaises(validator.Invalid):
                     validator.validate_reusable(bad, 'deploy')
+
+    def test_deploy_posts_every_status_to_the_one_record(self):
+        base = validator.load_yaml(ROOT / '.github/workflows/deploy-coolify.yml')
+        jobs = base['jobs']
+        self.assertEqual(jobs['deploy']['environment'],
+                         {'name': '${{ needs.plan.outputs.environment }}', 'deployment': False})
+        self.assertEqual(jobs['record']['outputs'], {'deployment-id': '${{ steps.create.outputs.id }}'})
+        target = {'GH_TOKEN': '${{ steps.app.outputs.token }}', 'DEPLOYMENT_ID': '${{ needs.record.outputs.deployment-id }}'}
+        for name, state in ((STARTED, 'in_progress'), (SUCCESS, 'success'), (FAILED, 'failure')):
+            with self.subTest(name=name):
+                step = deploy_step(base, name)
+                self.assertEqual({k: step['env'][k] for k in target}, target)
+                self.assertIn('state=' + state, step['run'])
+        self.assertEqual(deploy_step(base, FAILED)['if'], '${{ failure() || cancelled() }}')
+
+        def move(name, before):
+            steps = base_copy['jobs']['deploy']['steps']
+            step = steps.pop(next(i for i, s in enumerate(steps) if s.get('name') == name))
+            steps.insert(next(i for i, s in enumerate(steps) if s.get('name') == before), step)
+
+        for mutate in (
+            lambda w: w['jobs']['deploy']['environment'].pop('deployment'),
+            lambda w: w['jobs']['deploy']['environment'].update(deployment=True),
+            lambda w: w['jobs']['record'].pop('outputs'),
+            lambda w: deploy_step(w, STARTED)['env'].update(DEPLOYMENT_ID='${{ needs.plan.outputs.app }}'),
+            lambda w: deploy_step(w, SUCCESS)['env'].update(GH_TOKEN='${{ github.token }}'),
+            lambda w: deploy_step(w, SUCCESS).update(run=deploy_step(w, SUCCESS)['run'].replace("'-F', 'auto_inactive=false'", '')),
+            lambda w: deploy_step(w, SUCCESS).update(run=deploy_step(w, SUCCESS)['run'].replace('inactivate_older(', 'skip(')),
+            lambda w: deploy_step(w, SUCCESS)['env'].pop('SITE_URL'),
+            lambda w: deploy_step(w, FAILED).update({'if': '${{ always() }}'}),
+            lambda w: deploy_step(w, FAILED).pop('if'),
+            lambda w: deploy_step(w, STARTED).update({'if': '${{ false }}'}),
+            lambda w: deploy_step(w, SUCCESS).update({'continue-on-error': True, 'if': '${{ always() }}'}),
+            lambda w: next(s for s in w['jobs']['deploy']['steps'] if s.get('id') == 'app')['with'].update(
+                {'permission-contents': 'write'}),
+            lambda w: w['jobs']['deploy']['steps'].remove(deploy_step(w, STARTED)),
+            lambda w: move(SUCCESS, 'Check out retag script'),
+            lambda w: move(STARTED, 'Deploy the digest in Coolify and wait for the live build'),
+            lambda w: move(FAILED, 'Log out of GHCR'),
+        ):
+            base_copy = copy.deepcopy(base)
+            mutate(base_copy)
+            with self.subTest(workflow=base_copy), self.assertRaises(validator.Invalid):
+                validator.validate_reusable(base_copy, 'deploy')
+
+    def test_deployed_tag_success_keeps_other_apps_active(self):
+        base = validator.load_yaml(ROOT / '.github/workflows/deployed-tag.yml')
+        validator.validate_reusable(copy.deepcopy(base), 'deployed')
+        for old, new in (("'-F', 'auto_inactive=false'", ''), ('inactivate_older(', 'skip(')):
+            bad = copy.deepcopy(base)
+            record = next(s for s in bad['jobs']['tag']['steps'] if s.get('name') == 'Record GitHub Deployment')
+            record['run'] = record['run'].replace(old, new)
+            with self.subTest(old=old), self.assertRaises(validator.Invalid):
+                validator.validate_reusable(bad, 'deployed')
 
 
 if __name__ == "__main__":

@@ -244,7 +244,7 @@ def validate_workflow(workflow):
     require(any(step.get("run") == "bash .github/scripts/check.sh" for step in steps), "real repository check required")
 
 
-def validate_retag_steps(steps, source):
+def validate_retag_steps(steps, source, conditional=("Log out of GHCR",)):
     """Both callers execute the shared script from their reviewed workflow commit."""
     retags = [s for s in steps if s.get("name") == "Retag the deployed digest and verify"]
     require(len(retags) == 1, "one shared retag step required")
@@ -261,7 +261,7 @@ def validate_retag_steps(steps, source):
         "sparse-checkout": ".github/scripts/retag-deployed.sh",
     }, "retag script must come from this workflow's own commit")
     require(steps.index(checkout) < steps.index(retag), "checkout must precede retag")
-    require(all("if" not in s for s in steps if s.get("name") != "Log out of GHCR"),
+    require(all("if" not in s for s in steps if s.get("name") not in conditional),
             "deployment and retag steps must use the default success condition")
     require(any(s.get("uses", "").startswith("docker/setup-buildx-action@") for s in steps[:steps.index(retag)]),
             "Buildx setup required before retag")
@@ -470,6 +470,9 @@ def validate_reusable(workflow, kind):
         deployment = next(s for s in steps if s.get("name") == "Record GitHub Deployment")
         require("gh" in deployment.get("run", "") and "deployments" in deployment.get("run", ""),
                 "gh deployment API required")
+        require("'-f', 'state=success', '-F', 'auto_inactive=false'" in deployment.get("run", "")
+                and "inactivate_older(" in deployment.get("run", ""),
+                "success must keep other apps' records active and retire only older same-image records")
     elif kind == "release":
         require(set(jobs) == {"release"}, "one release job required")
         declared = call.get("inputs", {})
@@ -558,8 +561,10 @@ def validate_reusable(workflow, kind):
         require(jobs["deploy"].get("permissions") == {"contents": "read", "id-token": "write", "packages": "write"}
                 and jobs["deploy"].get("needs") == ["plan", "record"] and "if" not in jobs["deploy"],
                 "deploy permission boundary required")
-        require(jobs["deploy"].get("environment", {}).get("name") == "${{ needs.plan.outputs.environment }}",
-                "deploy runs in the caller environment")
+        require(jobs["record"].get("outputs") == {"deployment-id": "${{ steps.create.outputs.id }}"},
+                "record hands the deployment id to the deploy job")
+        require(jobs["deploy"].get("environment") == {"name": "${{ needs.plan.outputs.environment }}", "deployment": False},
+                "deploy runs in the caller environment without an Actions deployment (one record per deploy)")
         require(jobs["deploy"].get("concurrency", {}).get("cancel-in-progress") is False, "deploys must queue, never cancel")
         require(jobs["deploy"].get("concurrency", {}).get("group")
                 == "deploy-${{ needs.plan.outputs.app }}-${{ needs.plan.outputs.environment }}",
@@ -581,7 +586,8 @@ def validate_reusable(workflow, kind):
                 and 'echo "tag=deployed-$TAG_ENV"' in plan_run
                 and jobs["plan"].get("outputs", {}).get("tag") == "${{ steps.plan.outputs.tag }}",
                 "the plan must bind the protection tag to the target environment")
-        allowed_secrets = {"record": {"VERBANIUM_CI_PRIVATE_KEY"}, "deploy": {"TS_OAUTH_CLIENT_ID", "TS_AUDIENCE", "COOLIFY_DEPLOY_TOKEN"}}
+        allowed_secrets = {"record": {"VERBANIUM_CI_PRIVATE_KEY"},
+                           "deploy": {"VERBANIUM_CI_PRIVATE_KEY", "TS_OAUTH_CLIENT_ID", "TS_AUDIENCE", "COOLIFY_DEPLOY_TOKEN"}}
         for name, job in jobs.items():
             text = repr({k: v for k, v in job.items() if k != "runs-on"})
             if name != "plan":
@@ -600,7 +606,40 @@ def validate_reusable(workflow, kind):
         require(any(s.get("uses", "").startswith("tailscale/github-action@") and s.get("with", {}).get("tags") == "tag:ci"
                     for s in jobs["deploy"]["steps"]), "ephemeral tag:ci tailnet node required")
         deploy_steps = jobs["deploy"]["steps"]
-        validate_retag_steps(deploy_steps, "needs.plan.outputs")
+        failed_name = "Mark the deployment record failed"
+        validate_retag_steps(deploy_steps, "needs.plan.outputs", ("Log out of GHCR", failed_name))
+        # One record per deploy: the deploy job posts every status of the record job's Deployment.
+        token = next((s for s in deploy_steps if s.get("id") == "app"), {})
+        require(token.get("uses", "").startswith("actions/create-github-app-token@")
+                and token.get("with") == {"client-id": "${{ needs.plan.outputs.client-id }}",
+                                          "private-key": "${{ secrets.VERBANIUM_CI_PRIVATE_KEY }}",
+                                          "permission-deployments": "write"},
+                "the deploy job mints a deployments-only verbanium-ci token")
+        status_env = {"GH_TOKEN": "${{ steps.app.outputs.token }}",
+                      "DEPLOYMENT_ID": "${{ needs.record.outputs.deployment-id }}"}
+        names = [s.get("name") for s in deploy_steps]
+        statuses = {}
+        for name in ("Mark the deployment record in progress", "Mark the deployment record successful", failed_name):
+            require(names.count(name) == 1, "deployment status step required: " + name)
+            statuses[name] = deploy_steps[names.index(name)]
+            require({k: statuses[name].get("env", {}).get(k) for k in status_env} == status_env,
+                    "status steps post to the record job's deployment with the App token")
+        started, success, failed = statuses.values()
+        tailnet = next(s for s in deploy_steps if s.get("uses", "").startswith("tailscale/github-action@"))
+        retag = next(s for s in deploy_steps if s.get("name") == "Retag the deployed digest and verify")
+        require(deploy_steps.index(token) < deploy_steps.index(started) < deploy_steps.index(tailnet),
+                "the record is in_progress before the deploy starts")
+        require("-f state=in_progress" in started.get("run", "") and "-F auto_inactive=false" in started.get("run", ""),
+                "in_progress status required, keeping other apps' records active")
+        require(deploy_steps.index(retag) < deploy_steps.index(success)
+                and "'-f', 'state=success'" in success.get("run", "")
+                and "'-F', 'auto_inactive=false'" in success.get("run", "")
+                and "environment_url=" in success.get("run", "") and "inactivate_older(" in success.get("run", "")
+                and success.get("env", {}).get("SITE_URL") == "${{ needs.plan.outputs.site-url }}",
+                "success after live verification and retag, with the site URL, keeping other apps' records active")
+        require(failed.get("if") == "${{ failure() || cancelled() }}" and deploy_steps[-1] is failed
+                and "-f state=failure" in failed.get("run", ""),
+                "a failed or cancelled deploy marks the record failed")
         verify = next((s for s in deploy_steps if s.get("name") == "Deploy the digest in Coolify and wait for the live build"), {})
         require('if live; then' in verify.get("run", "")
                 and '"$status" == finished' in verify.get("run", "")
