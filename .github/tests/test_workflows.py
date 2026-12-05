@@ -49,6 +49,7 @@ PLAN = embedded_python('.github/workflows/image.yml', 'Validate inputs and publi
 MERGE = embedded_python('.github/workflows/image.yml', 'Merge and inspect OCI index')
 DEPLOYED = embedded_python('.github/workflows/deployed-tag.yml', 'Validate inputs and event boundary')
 RECORD = embedded_python('.github/workflows/deployed-tag.yml', 'Record GitHub Deployment')
+DEPLOY_SUCCESS = embedded_python('.github/workflows/deploy-coolify.yml', 'Mark the deployment record successful')
 RELEASE = embedded_python('.github/workflows/release.yml', 'Validate inputs and event boundary')
 NOTIFY = embedded_python('.github/workflows/release-notify.yml', 'Validate tags and event boundary')
 RETENTION = embedded_python('.github/workflows/ghcr-cleanup.yml', 'Protect the latest ten sha tags')
@@ -102,9 +103,20 @@ elif args[:1] == ["api"]:
             sys.exit(int(open(os.path.join(d, "create_exit")).read()))
         print(json.dumps({"id": int(os.environ.get("DEPLOYMENT_ID", "9001"))}))
     elif method == "POST" and "/deployments/" in path and path.endswith("/statuses"):
-        if os.path.exists(os.path.join(d, "status_exit")):
+        if "state=inactive" in args and os.path.exists(os.path.join(d, "inactive_exit")):
+            sys.exit(int(open(os.path.join(d, "inactive_exit")).read()))
+        if "state=inactive" not in args and os.path.exists(os.path.join(d, "status_exit")):
             sys.exit(int(open(os.path.join(d, "status_exit")).read()))
         print(json.dumps({"id": 1}))
+    elif method == "GET" and "/deployments?" in path:
+        if os.path.exists(os.path.join(d, "list_exit")):
+            sys.exit(int(open(os.path.join(d, "list_exit")).read()))
+        listing = os.path.join(d, "deployments.json")
+        print(open(listing).read() if os.path.exists(listing) else "[]")
+    elif method == "GET" and "/statuses?" in path:
+        old = path.split("/deployments/", 1)[1].split("/", 1)[0]
+        states = json.load(open(os.path.join(d, "states.json"))) if os.path.exists(os.path.join(d, "states.json")) else {}
+        print(json.dumps([{"state": states[old]}] if old in states else []))
     else:
         sys.exit(2)
 else:
@@ -326,7 +338,7 @@ class WorkflowBehaviorTests(unittest.TestCase):
                 self.assertEqual(values, {'image': 'ghcr.io/verbanium-lab/iblonda-web',
                                           'digest': 'sha256:' + 'a' * 64, 'tag': 'deployed-' + target,
                                           'release': '', 'deployment-environment':
-                                          {'dev': 'dev', 'rc': 'rc', 'prod': 'production'}[target]})
+                                          {'dev': 'dev', 'rc': 'release-candidate', 'prod': 'production'}[target]})
 
     def test_deployed_tag_rejects_malformed_inputs_and_events(self):
         for changes in (
@@ -359,22 +371,28 @@ class WorkflowBehaviorTests(unittest.TestCase):
         self.assertIn("'-f', 'required_contexts[]'", record)
         self.assertNotIn('required_contexts[]=', record)
 
-    def record_deployment(self, create_exit=0, status_exit=0, deployment_id=9001, **changes):
+    def record_deployment(self, create_exit=0, status_exit=0, deployment_id=9001, script=None,
+                          deployments=None, states=None, inactive_exit=0, list_exit=0, **changes):
         with tempfile.TemporaryDirectory() as directory:
             d = Path(directory)
             (d / 'gh').write_text(FAKE_GH_DEPLOY)
             (d / 'gh').chmod(0o755)
-            if create_exit:
-                (d / 'create_exit').write_text(str(create_exit))
-            if status_exit:
-                (d / 'status_exit').write_text(str(status_exit))
+            for name, value in (('create_exit', create_exit), ('status_exit', status_exit),
+                                ('inactive_exit', inactive_exit), ('list_exit', list_exit)):
+                if value:
+                    (d / name).write_text(str(value))
+            if deployments is not None:
+                (d / 'deployments.json').write_text(json.dumps(deployments))
+            if states is not None:
+                (d / 'states.json').write_text(json.dumps(states))
             env = dict(PATH=f"{d}:{os.environ['PATH']}", FAKE_DIR=str(d), GH_TOKEN='workflow-token',
                        DEPLOYMENT_ID=str(deployment_id),
                        REPOSITORY='verbanium-lab/iblonda-apps', DEPLOYMENT_ENV='production',
                        IMAGE='ghcr.io/verbanium-lab/iblonda-web', DIGEST='sha256:' + 'd' * 64,
-                       RELEASE='', DEFAULT_BRANCH='main')
+                       RELEASE='', DEFAULT_BRANCH='main', GITHUB_REPOSITORY='verbanium-lab/iblonda-apps',
+                       SITE_URL='https://iblonda.tv')
             env.update(changes)
-            result = subprocess.run([sys.executable, '-c', RECORD], env=env, capture_output=True, text=True)
+            result = subprocess.run([sys.executable, '-c', script or RECORD], env=env, capture_output=True, text=True)
             log = (d / 'gh.log').read_text() if (d / 'gh.log').exists() else ''
             calls = [json.loads(line) for line in log.splitlines() if line.strip()]
             return result, calls
@@ -400,7 +418,7 @@ class WorkflowBehaviorTests(unittest.TestCase):
         for image, deploy_env in (
             ('ghcr.io/verbanium-lab/iblonda-web', 'production'),
             ('ghcr.io/verbanium-lab/iblonda-admin', 'production'),
-            ('ghcr.io/verbanium-lab/iblonda-web', 'rc'),
+            ('ghcr.io/verbanium-lab/iblonda-web', 'release-candidate'),
             ('ghcr.io/verbanium-lab/iblonda-web', 'dev'),
         ):
             with self.subTest(image=image, deploy_env=deploy_env):
@@ -457,6 +475,90 @@ class WorkflowBehaviorTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         status = self.deployment_status_call(calls)
         self.assertTrue(any('/deployments/4242/statuses' in a for a in status))
+
+    # Both success paths (manual deployed-tag and automatic deploy-coolify) share one environment
+    # between apps, e.g. iblonda admin and web in production.
+    SHARED_ENVIRONMENT = [
+        {'id': 9000, 'payload': {'image': 'ghcr.io/verbanium-lab/iblonda-web'}},          # older web, success
+        {'id': 8990, 'payload': {'image': 'ghcr.io/verbanium-lab/iblonda-admin'}},        # admin, success
+        {'id': 8980, 'payload': json.dumps({'image': 'ghcr.io/verbanium-lab/iblonda-web',
+                                            'digest': 'sha256:' + 'c' * 64, 'release': ''})},  # string payload
+        {'id': 8970, 'payload': {'image': 'ghcr.io/verbanium-lab/iblonda-web'}},          # already inactive
+        {'id': 8960, 'payload': {'image': 'ghcr.io/verbanium-lab/iblonda-web'}},          # failed deploy
+        {'id': 8950, 'payload': {}},                                                       # Actions record
+        {'id': 8940, 'payload': ''},                                                       # no payload
+        {'id': 9500, 'payload': {'image': 'ghcr.io/verbanium-lab/iblonda-web'}},          # newer than ours
+    ]
+    SHARED_STATES = {'9000': 'success', '8990': 'success', '8980': 'success', '8970': 'inactive',
+                     '8960': 'failure', '8950': 'success', '8940': 'success', '9500': 'success'}
+
+    def success_scripts(self):
+        return (('deployed-tag', RECORD), ('deploy-coolify', DEPLOY_SUCCESS))
+
+    @staticmethod
+    def posted_states(calls):
+        posted = []
+        for call in calls:
+            path = next((a for a in call if a.startswith('repos/')), '')
+            if call[:3] == ['api', '-X', 'POST'] and path.endswith('/statuses'):
+                state = next(a for a in call if a.startswith('state='))
+                posted.append((int(path.split('/deployments/')[1].split('/')[0]), state.split('=', 1)[1], call))
+        return posted
+
+    def test_success_keeps_other_apps_active_and_retires_older_same_image_records(self):
+        for name, script in self.success_scripts():
+            with self.subTest(workflow=name):
+                result, calls = self.record_deployment(script=script, deployments=self.SHARED_ENVIRONMENT,
+                                                       states=self.SHARED_STATES)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                posted = self.posted_states(calls)
+                self.assertEqual([(i, s) for i, s, _ in posted],
+                                 [(9001, 'success'), (9000, 'inactive'), (8980, 'inactive')])
+                success = posted[0][2]
+                self.assertEqual(success[success.index('auto_inactive=false') - 1], '-F')
+                listing = next(c for c in calls if c[:3] == ['api', '-X', 'GET'] and '/deployments?' in c[3])
+                self.assertEqual(listing[3], 'repos/verbanium-lab/iblonda-apps/deployments?'
+                                             'environment=production&per_page=100')
+                self.assertNotIn('::warning::', result.stdout)
+
+    def test_deploy_coolify_success_carries_the_site_url(self):
+        result, calls = self.record_deployment(script=DEPLOY_SUCCESS, deployment_id=777)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        [(deployment, state, call)] = self.posted_states(calls)
+        self.assertEqual((deployment, state), (777, 'success'))
+        self.assertIn('environment_url=https://iblonda.tv', call)
+        self.assertIn('auto_inactive=false', call)
+
+    def test_deploy_coolify_success_rejects_a_missing_deployment_id(self):
+        for value in ('', 'abc', '12\n34'):
+            with self.subTest(value=value):
+                result, calls = self.record_deployment(script=DEPLOY_SUCCESS, DEPLOYMENT_ID=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+
+    def test_failure_to_retire_older_records_only_warns(self):
+        for name, script in self.success_scripts():
+            for changes in (dict(inactive_exit=1), dict(list_exit=1)):
+                with self.subTest(workflow=name, changes=changes):
+                    result, calls = self.record_deployment(script=script, deployments=self.SHARED_ENVIRONMENT,
+                                                           states=self.SHARED_STATES, **changes)
+                    self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                    self.assertIn('::warning::', result.stdout)
+                    posted = self.posted_states(calls)
+                    self.assertEqual(posted[0][:2], (9001, 'success'))
+                    if 'inactive_exit' in changes:
+                        # Every candidate is still tried after the first failure.
+                        self.assertEqual([(i, s) for i, s, _ in posted[1:]], [(9000, 'inactive'), (8980, 'inactive')])
+                    else:
+                        self.assertEqual(posted[1:], [])
+
+    def test_success_status_failure_still_fails_the_step(self):
+        for name, script in self.success_scripts():
+            with self.subTest(workflow=name):
+                result, calls = self.record_deployment(script=script, status_exit=1,
+                                                       deployments=self.SHARED_ENVIRONMENT, states=self.SHARED_STATES)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual([(i, s) for i, s, _ in self.posted_states(calls)], [(9001, 'success')])
 
     def release(self, **changes):
         with tempfile.TemporaryDirectory() as directory:

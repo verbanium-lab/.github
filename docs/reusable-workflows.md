@@ -583,7 +583,8 @@ What the workflow does:
 - Creates a GitHub Deployment in the caller repository (`production`, `rc` or `dev`) with `ref` set to
   the release target commit when `release` is supplied and resolves, otherwise the default branch.
   Payload fields: `image`, `digest`, `release`. A success deployment status is recorded with no
-  `environment_url`.
+  `environment_url` and with `auto_inactive=false`; see
+  [Deployment records in a shared environment](#deployment-records-in-a-shared-environment).
 - Uses only the job's `GITHUB_TOKEN` with `contents: read`, `packages: write` and `deployments: write`;
   it checks out only the shared retag script from this reusable workflow's own commit
   (`job.workflow_sha`), with credentials disabled, and accepts no secret. The package must grant the
@@ -668,8 +669,25 @@ amendment 2026-10-28; .github#25). Its three jobs:
 | Job | Permissions | What it does |
 | --- | --- | --- |
 | `plan` | none | Validates every input against the run: main push, `image-tags` is `<image>:sha-<this commit>`, `sha7` is this commit, the digest, the Coolify UUID, https URLs under `verbanium.dev` or `iblonda.tv` (product domains on the allowlist), the environment and the App client ID. Later jobs read only its outputs. |
-| `record` | none (App token) | Creates the GitHub Deployment with the verbanium-ci App in the caller's environment (`deployment: false`). |
-| `deploy` | `contents: read`, `id-token: write`, `packages: write` | Fails first if a deploy secret is empty, then joins the tailnet as an ephemeral `tag:ci` node (Tailscale workload identity), sets `sha256-<hex>` as the Coolify image tag, deploys, waits up to 10 minutes for Coolify, then up to 5 minutes for `verify-url` to report `sha7`. After live verification, moves `deployed-<env>` to the deployed digest and verifies the tag. Deploy and retag share the app/environment lock (`cancel-in-progress: false`). |
+| `record` | none (App token) | Creates the GitHub Deployment with the verbanium-ci App in the caller's environment (`deployment: false`) and hands its id to `deploy` as the `deployment-id` output. |
+| `deploy` | `contents: read`, `id-token: write`, `packages: write`, plus a verbanium-ci App token with `deployments: write` | Fails first if a deploy secret is empty, then marks the record `in_progress`, joins the tailnet as an ephemeral `tag:ci` node (Tailscale workload identity), sets `sha256-<hex>` as the Coolify image tag, deploys, waits up to 10 minutes for Coolify, then up to 5 minutes for `verify-url` to report `sha7`. After live verification, moves `deployed-<env>` to the deployed digest, verifies the tag and marks the record `success` with `site-url` as `environment_url`. A failed, cancelled or timed-out job marks it `failure`. Deploy and retag share the app/environment lock (`cancel-in-progress: false`). |
+
+Each deploy has exactly one GitHub Deployment, the `record` job's. Both jobs name the environment
+with `deployment: false`: the environment still supplies its secrets and protection rules, but
+Actions creates no Deployment of its own. Before this, the `deploy` job's environment created a
+second record (`ref` `main`, no description) that got all the statuses, while the App record got
+none. The environment URL is therefore on the success status, not on the job.
+
+### Deployment records in a shared environment
+
+Several apps deploy to one environment, e.g. iblonda admin and web both to `production`. GitHub's
+default `auto_inactive=true` on a `success` status marks every other Deployment in the environment
+`inactive`, so the newer app's deploy hid the other app's live record. Both `deploy-coolify.yml`
+and `deployed-tag.yml` therefore post `success` with `auto_inactive=false`, then list the newest
+100 Deployments of the environment and mark `inactive` only the older ones whose `payload.image`
+equals this image and whose latest status is `success`. Records without a payload image (such as
+the old Actions-made ones) and other images stay as they are. A failure to list or inactivate
+prints a warning and never fails the job: the tag move and the new record are what count.
 
 `TS_OAUTH_CLIENT_ID`, `TS_AUDIENCE` and `COOLIFY_DEPLOY_TOKEN` are environment secrets of
 `production` (main-only branch policy); the verbanium-ci App key is an environment secret (Studio)
@@ -687,7 +705,7 @@ reviewed `zizmor: ignore[secrets-inherit]`.
 | `sha7` | yes | Short commit the live site must report |
 | `build-number` | no | Build number for the record; empty when the app has none |
 | `coolify-app-uuid` | yes | Coolify application UUID (a repository variable, e.g. `STUDIO_COOLIFY_APP_UUID`) |
-| `site-url` | yes | Environment URL shown on the deployment |
+| `site-url` | yes | `environment_url` of the record's success status |
 | `verify-url` | yes | Fetched after the deploy until it reports `sha7` |
 | `verify-json-field` | no | JSON field of `verify-url` holding `sha7` (e.g. `sha` for `/healthz`); empty: the page text must contain `sha7` |
 | `environment` | no | `production` (default), `release-candidate` or `dev` |

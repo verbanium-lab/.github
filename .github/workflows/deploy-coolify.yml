@@ -2,10 +2,12 @@
 # .github#25). Three jobs:
 #   plan    validates every input against the run (the image tag is `sha-<this commit>`, sha7 is
 #           this commit) and hands the validated values on as outputs;
-#   record  creates the GitHub Deployment with the verbanium-ci App (Tower reads it later);
-#   deploy  joins the tailnet as an ephemeral tag:ci node (Tailscale workload identity, no stored
-#           key), sets the digest as the Coolify image tag, deploys, waits for Coolify, then waits
-#           until the live site reports this commit, then protects the digest with deployed-<env>.
+#   record  creates the one GitHub Deployment of this deploy with the verbanium-ci App (Tower reads
+#           it later) and hands its id on;
+#   deploy  marks the record in_progress, joins the tailnet as an ephemeral tag:ci node (Tailscale
+#           workload identity, no stored key), sets the digest as the Coolify image tag, deploys,
+#           waits for Coolify, then waits until the live site reports this commit, protects the
+#           digest with deployed-<env> and marks the record success (or failure).
 # The deploy secrets TS_OAUTH_CLIENT_ID, TS_AUDIENCE and COOLIFY_DEPLOY_TOKEN are secrets of the
 # caller's environment (default `production`, main-only branch policy); the record and deploy jobs
 # run in that environment. The calling job must use `secrets: inherit`: without it GitHub resolves
@@ -199,7 +201,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # The GitHub Deployment record, created by the verbanium-ci App (ADR 0009). The App key comes
-  # from the caller's environment or, failing that, the caller; this is the only record it creates.
+  # from the caller's environment or, failing that, the caller. It is the only record of a deploy:
+  # every job names the environment with `deployment: false`, so Actions creates none of its own,
+  # and the deploy job posts this record's statuses (in_progress, then success or failure).
   record:
     name: deployment record
     needs: plan
@@ -209,6 +213,8 @@ jobs:
     environment:
       name: ${{ needs.plan.outputs.environment }}
       deployment: false
+    outputs:
+      deployment-id: ${{ steps.create.outputs.id }}
     steps:
       - name: Mint verbanium-ci token
         id: app
@@ -218,6 +224,7 @@ jobs:
           private-key: ${{ secrets.VERBANIUM_CI_PRIVATE_KEY }}
           permission-deployments: write
       - name: Create GitHub Deployment
+        id: create
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP: ${{ needs.plan.outputs.app }}
@@ -239,6 +246,7 @@ jobs:
           id="$(gh api --method POST "repos/$GITHUB_REPOSITORY/deployments" \
             --input "$RUNNER_TEMP/deployment.json" --jq '.id')"
           [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::GitHub did not return a deployment id"; exit 1; }
+          echo "id=$id" >> "$GITHUB_OUTPUT"
           {
             echo "### $APP deployment record"
             echo
@@ -256,9 +264,11 @@ jobs:
       contents: read # Read only this workflow's shared retag script.
       packages: write # Protect the digest only after live verification.
       id-token: write # Tailscale workload identity (GitHub OIDC token)
+    # The environment gives the deploy secrets and protection rules. `deployment: false`: no second,
+    # Actions-made Deployment; the site URL goes on the record's success status instead.
     environment:
       name: ${{ needs.plan.outputs.environment }}
-      url: ${{ needs.plan.outputs.site-url }}
+      deployment: false
     concurrency:
       group: deploy-${{ needs.plan.outputs.app }}-${{ needs.plan.outputs.environment }}
       cancel-in-progress: false
@@ -278,6 +288,22 @@ jobs:
             echo "::error::empty deploy secrets: ${missing[*]}. Set them in the caller's environment and call this workflow with 'secrets: inherit' (environment secrets are empty in a reusable workflow otherwise, actions/runner#4453)."
             exit 1
           fi
+      - name: Mint verbanium-ci token
+        id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ needs.plan.outputs.client-id }}
+          private-key: ${{ secrets.VERBANIUM_CI_PRIVATE_KEY }}
+          permission-deployments: write
+      - name: Mark the deployment record in progress
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DEPLOYMENT_ID: ${{ needs.record.outputs.deployment-id }}
+        run: |
+          set -euo pipefail
+          [[ "$DEPLOYMENT_ID" =~ ^[0-9]+$ ]] || { echo "::error::the record job returned no deployment id"; exit 1; }
+          gh api --method POST "repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+            -f state=in_progress -F auto_inactive=false > /dev/null
       - name: Join the tailnet (ephemeral, tag:ci)
         uses: tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd # v4.2.0
         with:
@@ -357,6 +383,75 @@ jobs:
           DIGEST: ${{ needs.plan.outputs.digest }}
           TAG: ${{ needs.plan.outputs.tag }}
         run: bash _github-defaults/.github/scripts/retag-deployed.sh
+      # Apps share environments (iblonda admin and web both deploy to production), so GitHub's
+      # default auto_inactive would mark the other app's live record inactive. Only older successful
+      # records of the same image are retired; failing that only warns.
+      - name: Mark the deployment record successful
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DEPLOYMENT_ID: ${{ needs.record.outputs.deployment-id }}
+          DEPLOYMENT_ENV: ${{ needs.plan.outputs.environment }}
+          IMAGE: ${{ needs.plan.outputs.image }}
+          SITE_URL: ${{ needs.plan.outputs.site-url }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.parse
+
+          env = os.environ
+          repository = env['GITHUB_REPOSITORY']
+          if not re.fullmatch(r'[0-9]+', env.get('DEPLOYMENT_ID', '')):
+              raise SystemExit('Invalid deployment id')
+          deployment_id = int(env['DEPLOYMENT_ID'])
+
+          def gh(*args):
+              return subprocess.check_output(['gh', 'api', *args], text=True)
+
+          def inactivate_older(environment, image, current):
+              try:
+                  query = urllib.parse.urlencode({'environment': environment, 'per_page': 100})
+                  deployments = json.loads(gh('-X', 'GET', f'repos/{repository}/deployments?{query}'))
+              except (subprocess.CalledProcessError, ValueError) as error:
+                  print(f'::warning::Could not list the {environment} deployments: {error}')
+                  return
+              for item in deployments if isinstance(deployments, list) else []:
+                  try:
+                      payload = item.get('payload')
+                      if isinstance(payload, str):
+                          payload = json.loads(payload) if payload.strip() else None
+                      old = item.get('id')
+                      if (not isinstance(payload, dict) or payload.get('image') != image
+                              or not isinstance(old, int) or old >= current):
+                          continue
+                      statuses = json.loads(gh('-X', 'GET', f'repos/{repository}/deployments/{old}/statuses?per_page=1'))
+                      if statuses and statuses[0].get('state') == 'success':
+                          gh('-X', 'POST', f'repos/{repository}/deployments/{old}/statuses', '-f', 'state=inactive')
+                          print(f'Marked older {image} deployment {old} inactive.')
+                  except (subprocess.CalledProcessError, ValueError, TypeError, AttributeError) as error:
+                      print(f"::warning::Could not mark older deployment {item.get('id') if isinstance(item, dict) else '?'} inactive: {error}")
+
+          gh('-X', 'POST', f'repos/{repository}/deployments/{deployment_id}/statuses',
+             '-f', 'state=success', '-f', f"environment_url={env['SITE_URL']}", '-F', 'auto_inactive=false')
+          print(f'Deployment {deployment_id} is successful.')
+          inactivate_older(env['DEPLOYMENT_ENV'], env['IMAGE'], deployment_id)
+          PY
       - name: Log out of GHCR
         if: ${{ always() }}
         run: docker logout ghcr.io
+      # Also on a cancel or timeout, so the record never stays in_progress.
+      - name: Mark the deployment record failed
+        if: ${{ failure() || cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DEPLOYMENT_ID: ${{ needs.record.outputs.deployment-id }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" || ! "$DEPLOYMENT_ID" =~ ^[0-9]+$ ]]; then
+            echo "::warning::no verbanium-ci token or deployment id; the record keeps its last status"
+            exit 0
+          fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/deployments/$DEPLOYMENT_ID/statuses" \
+            -f state=failure -F auto_inactive=false > /dev/null

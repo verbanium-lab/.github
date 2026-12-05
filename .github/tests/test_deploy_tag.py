@@ -41,6 +41,13 @@ else:
     print(json.dumps({'sha': os.environ['LIVE_SHA']}))
 '''
 
+FAKE_GH = '''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ['GH_LOG'], 'a') as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+print('{}')
+'''
+
 
 class DeployTagTests(unittest.TestCase):
     def setUp(self):
@@ -138,6 +145,61 @@ class DeployTagTests(unittest.TestCase):
                                             env=env, capture_output=True, text=True)
                     self.assertEqual(tagged.returncode, 0, tagged.stderr)
                 self.assertEqual(bool(self.calls()), success)
+
+    def gh_calls(self, step_name, **changes):
+        (self.directory / 'gh').write_text(FAKE_GH)
+        (self.directory / 'gh').chmod(0o755)
+        log = self.directory / 'gh.log'
+        log.unlink(missing_ok=True)
+        step = next(s for s in self.workflow['jobs']['deploy']['steps'] if s.get('name') == step_name)
+        env = dict(self.env, GH_LOG=str(log), GH_TOKEN='app-token', DEPLOYMENT_ID='4242',
+                   GITHUB_REPOSITORY='verbanium-lab/iblonda-apps')
+        env.update(changes)
+        result = subprocess.run(['bash', '-e', '-c', step['run']], env=env, capture_output=True, text=True)
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return result, calls
+
+    def test_deploy_job_creates_no_second_deployment(self):
+        deploy = self.workflow['jobs']['deploy']
+        self.assertEqual(deploy['environment'], {'name': '${{ needs.plan.outputs.environment }}', 'deployment': False})
+        self.assertEqual(self.workflow['jobs']['record']['outputs'],
+                         {'deployment-id': '${{ steps.create.outputs.id }}'})
+
+    def test_record_job_exports_the_deployment_id(self):
+        create = next(s for s in self.workflow['jobs']['record']['steps'] if s.get('id') == 'create')
+        (self.directory / 'gh').write_text('#!/bin/sh\necho 31337\n')
+        (self.directory / 'gh').chmod(0o755)
+        env = dict(self.env, APP='studio', LABEL='sha-' + 'a' * 40, SHA7='a' * 7, BUILD_NUMBER='12',
+                   TARGET_ENV='production', GITHUB_SHA='a' * 40, GITHUB_REPOSITORY='verbanium-lab/studio',
+                   RUNNER_TEMP=str(self.directory))
+        result = subprocess.run(['bash', '-e', '-c', create['run']], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('id=31337\n', (self.directory / 'output').read_text())
+
+    def test_in_progress_and_failure_statuses_go_to_the_record(self):
+        for name, state in (('Mark the deployment record in progress', 'in_progress'),
+                            ('Mark the deployment record failed', 'failure')):
+            with self.subTest(state=state):
+                result, calls = self.gh_calls(name)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls, [['api', '--method', 'POST',
+                                          'repos/verbanium-lab/iblonda-apps/deployments/4242/statuses',
+                                          '-f', 'state=' + state, '-F', 'auto_inactive=false']])
+
+    def test_in_progress_requires_the_record_id(self):
+        for value in ('', 'abc', '1;2'):
+            with self.subTest(value=value):
+                result, calls = self.gh_calls('Mark the deployment record in progress', DEPLOYMENT_ID=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+
+    def test_failure_status_without_token_or_record_only_warns(self):
+        for changes in ({'GH_TOKEN': ''}, {'DEPLOYMENT_ID': ''}):
+            with self.subTest(changes=changes):
+                result, calls = self.gh_calls('Mark the deployment record failed', **changes)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('::warning::', result.stdout)
+                self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':
